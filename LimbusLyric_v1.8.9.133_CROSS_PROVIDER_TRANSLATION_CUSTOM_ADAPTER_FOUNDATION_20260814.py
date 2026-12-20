@@ -46314,6 +46314,8 @@ def _h13_detected_player_track(self):
     # The selected player's own Windows media session is the sole canonical identity witness.
     try:
         state=self.media_sync.snapshot() or {}
+        try: _am_record_media_probe(state)
+        except Exception: pass
         song=str(state.get('media_title') or '').strip()
         artist=str(state.get('media_artist') or '').strip()
         source=str(state.get('media_source') or '')
@@ -86424,6 +86426,534 @@ def _v137_run_semantic_fixture_cli(argv=None):
         sys.stdout.flush()
     return 0
 
+
+# ==================== Apple Music local lyric cache (Windows client) ====================
+# The Windows Apple Music client caches the official TTML lyrics it downloads under
+#   %LOCALAPPDATA%\Packages\AppleInc.AppleMusicWin_nzyj5cx40ttqa\AC\INetCache
+# as ttmlLyrics[N].json / syllable-lyrics[N].json.  Each JSON wraps the TTML payload
+# (word-level timing, optional translations/romanizations).  When Apple Music is the
+# selected player we read this local cache first and convert TTML into the same
+# Enhanced-LRC word-clock text this app already renders; if no cached lyric fits the
+# current track, the original provider search (NetEase / QQ / KuGou) runs unchanged.
+# No Apple account token or network request is used.
+import xml.etree.ElementTree as _am_ET
+
+_AM_CACHE_PACKAGE = 'AppleInc.AppleMusicWin_nzyj5cx40ttqa'
+_AM_CACHE_FILE_RE = re.compile(r'^(?:ttmlLyrics|syllable-lyrics)\[\d+\]\.json$', re.I)
+_AM_CACHE_MAX_FILE_BYTES = 8 * 1024 * 1024
+_AM_CACHE_MAX_FILES = 64
+_AM_TIMELINE_SLACK_MS = 4000
+_AM_CACHE_ROOT_OVERRIDE = None
+
+_AM_MEDIA_PROBE = {'mono': 0.0, 'duration_ms': 0, 'position_ms': None}
+_AM_CACHE_INDEX = {}
+_AM_CACHE_INDEX_LOCK = threading.Lock()
+_AM_SEARCH_PRE = None
+_AM_SKIP_ROLES = ('x-translation', 'x-romanization', 'x-bg', 'x-bgmain')
+
+
+def _am_cache_roots():
+    override = globals().get('_AM_CACHE_ROOT_OVERRIDE')
+    if override:
+        return [str(override)]
+    local = str(os.environ.get('LOCALAPPDATA') or '').strip()
+    if not local:
+        return []
+    packages = os.path.join(local, 'Packages')
+    roots = []
+    exact = os.path.join(packages, _AM_CACHE_PACKAGE, 'AC', 'INetCache')
+    if os.path.isdir(exact):
+        roots.append(exact)
+    else:
+        try:
+            for name in sorted(os.listdir(packages)):
+                if str(name).lower().startswith('appleinc.applemusicwin'):
+                    candidate = os.path.join(packages, name, 'AC', 'INetCache')
+                    if os.path.isdir(candidate):
+                        roots.append(candidate)
+        except OSError:
+            pass
+    return roots
+
+
+def _am_parse_time_ms(value):
+    if value is None:
+        return None
+    text = str(value).strip().replace(',', '.')
+    if not text:
+        return None
+    m = re.match(r'^(\d+):(\d{1,2}):(\d{1,2}(?:\.\d+)?)$', text)
+    if m:
+        try:
+            return int(round((int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))) * 1000))
+        except Exception:
+            return None
+    m = re.match(r'^(\d+):(\d{1,2}(?:\.\d+)?)$', text)
+    if m:
+        try:
+            return int(round((int(m.group(1)) * 60 + float(m.group(2))) * 1000))
+        except Exception:
+            return None
+    m = re.match(r'^(\d+(?:\.\d+)?)(ms|s|m|h)?$', text, re.I)
+    if m:
+        try:
+            unit = (m.group(2) or 's').lower()
+            return int(round(float(m.group(1)) * {'ms': 1.0, 's': 1000.0, 'm': 60000.0, 'h': 3600000.0}[unit]))
+        except Exception:
+            return None
+    return None
+
+
+def _am_xml_local(tag):
+    return str(tag or '').rsplit('}', 1)[-1].lower()
+
+
+def _am_xml_attr(element, name):
+    target = str(name or '').lower()
+    for key, val in (getattr(element, 'attrib', None) or {}).items():
+        if str(key).rsplit('}', 1)[-1].lower() == target:
+            return str(val)
+    return ''
+
+
+def _am_span_role(element):
+    return _am_xml_attr(element, 'role').strip().lower()
+
+
+def _am_norm_text(text):
+    return re.sub(r'\s+', ' ', str(text or '')).strip()
+
+
+def _am_is_cjk_char(ch):
+    return bool(ch) and (
+        '\u2e80' <= ch <= '\u9fff' or '\uff00' <= ch <= '\uffef' or '\u3000' <= ch <= '\u303f'
+    )
+
+
+_AM_CLOSING_PUNCT = set(',.!?;:)]}%\'"…，。！？；：、）」』】》')
+
+
+def _am_join_separator(prev_text, next_text):
+    if not prev_text or not next_text:
+        return ''
+    a = prev_text[-1]
+    b = next_text[0]
+    if a.isspace() or b.isspace():
+        return ''
+    if _am_is_cjk_char(a) and _am_is_cjk_char(b):
+        return ''
+    if b in _AM_CLOSING_PUNCT:
+        return ''
+    return ' '
+
+
+def _am_ttml_to_lrc(ttml_text):
+    """Convert Apple Music TTML into Enhanced-LRC text.  Returns a dict or None.
+
+    Output line shape matches the app's existing YRC/QRC/KRC conversion:
+        [mm:ss.mmm]<mm:ss.mmm>word <mm:ss.mmm>word<mm:ss.mmm>
+    Lines without word clocks fall back to ordinary line-LRC rows.
+    """
+    raw = str(ttml_text or '').strip().lstrip('\ufeff')
+    if not raw or '<' not in raw:
+        return None
+    root = None
+    for attempt in (raw,):
+        try:
+            root = _am_ET.fromstring(attempt.encode('utf-8'))
+            break
+        except Exception:
+            idx = attempt.find('<tt')
+            if idx > 0:
+                try:
+                    root = _am_ET.fromstring(attempt[idx:].encode('utf-8'))
+                except Exception:
+                    root = None
+            if root is None:
+                continue
+    if root is None:
+        return None
+
+    body = None
+    for element in root.iter():
+        if _am_xml_local(element.tag) == 'body':
+            body = element
+            break
+    timeline_dur = _am_parse_time_ms(_am_xml_attr(body, 'dur')) if body is not None else None
+
+    container = body if body is not None else root
+    rows = []  # (line_start_ms, line_text)
+    max_end = 0
+    for p in container.iter():
+        if _am_xml_local(p.tag) != 'p':
+            continue
+        p_role = _am_span_role(p)
+        if p_role in _AM_SKIP_ROLES:
+            continue
+        p_start = _am_parse_time_ms(_am_xml_attr(p, 'begin'))
+        p_end = _am_parse_time_ms(_am_xml_attr(p, 'end'))
+
+        words = []  # [start_ms, end_ms, text]
+
+        def _walk(element):
+            lead = _am_norm_text(getattr(element, 'text', ''))
+            if lead:
+                words.append([None, None, lead])
+            for child in list(element):
+                tag = _am_xml_local(child.tag)
+                role = _am_span_role(child)
+                if tag == 'span' and role not in _AM_SKIP_ROLES:
+                    has_span_child = any(
+                        _am_xml_local(gc.tag) == 'span' and _am_span_role(gc) not in _AM_SKIP_ROLES
+                        for gc in list(child)
+                    )
+                    if has_span_child:
+                        _walk(child)
+                    else:
+                        text = _am_norm_text(''.join(child.itertext()))
+                        if text:
+                            words.append([
+                                _am_parse_time_ms(_am_xml_attr(child, 'begin')),
+                                _am_parse_time_ms(_am_xml_attr(child, 'end')),
+                                text,
+                            ])
+                elif tag == 'span' and role not in ('',) and _am_norm_text(getattr(child, 'tail', '')):
+                    pass
+                tail = _am_norm_text(getattr(child, 'tail', ''))
+                if tail and tag != 'span':
+                    words.append([None, None, tail])
+                elif tail and tag == 'span' and _am_norm_text(''.join(child.itertext())):
+                    # Spaces/tails between timed word spans are implied by the join rule.
+                    pass
+
+        _walk(p)
+        words = [w for w in words if str(w[2] or '').strip()]
+        if not words:
+            continue
+
+        timed = any(w[0] is not None for w in words)
+        if not timed:
+            line_start = p_start
+            if line_start is None:
+                continue
+            plain = ''
+            for i, w in enumerate(words):
+                if i:
+                    plain += _am_join_separator(plain, w[2])
+                plain += w[2]
+            if not plain:
+                continue
+            rows.append((int(line_start), f'[{_format_lrc_ms(line_start)}]{plain}'))
+            if p_end is not None:
+                max_end = max(max_end, int(p_end))
+            continue
+
+        if p_start is None:
+            p_start = next((int(w[0]) for w in words if w[0] is not None), None)
+        if p_start is None:
+            continue
+        cursor = int(p_start)
+        for i, w in enumerate(words):
+            if w[0] is None:
+                w[0] = cursor
+            if w[1] is None or w[1] < w[0]:
+                nxt = next((int(w2[0]) for w2 in words[i + 1:] if w2[0] is not None), None)
+                w[1] = nxt if nxt is not None else (p_end if p_end is not None else w[0] + 1200)
+            cursor = int(w[1])
+
+        parts = [f'[{_format_lrc_ms(p_start)}]']
+        for i, w in enumerate(words):
+            sep = _am_join_separator(w[2], words[i + 1][2]) if i + 1 < len(words) else ''
+            parts.append(f'<{_format_lrc_ms(w[0])}>{w[2]}{sep}')
+        last_end = int(words[-1][1]) if words[-1][1] is not None else None
+        if last_end is not None and last_end > int(p_start):
+            parts.append(f'<{_format_lrc_ms(last_end)}>')
+            max_end = max(max_end, last_end)
+        rows.append((int(p_start), ''.join(parts)))
+
+    if not rows:
+        return None
+    rows.sort(key=lambda item: item[0])
+    lrc = '\n'.join(text for _start, text in rows).strip()
+    if not lrc:
+        return None
+    duration_ms = int(timeline_dur or 0) or int(max_end or 0)
+    return {'lrc': lrc, 'duration_ms': duration_ms, 'lines': len(rows)}
+
+
+def _am_catalog_id(lyrics_id):
+    text = str(lyrics_id or '')
+    if not text.startswith('AP_'):
+        return ''
+    main, _, suffix = text[3:].partition('-')
+    if not main or not (main.isascii() and main.isdigit()):
+        return ''
+    if suffix:
+        if not suffix[0].isalpha() or not all(ch.isascii() and (ch.isalnum() or ch == '-') for ch in suffix):
+            return ''
+    return main
+
+
+def _am_extract_lyrics_payload(payload):
+    """Yield (track_id, ttml) pairs from a cached JSON payload (legacy or 1.7 JSON:API)."""
+    out = []
+    if not isinstance(payload, dict):
+        return out
+    status = payload.get('status')
+    if isinstance(status, str) and status and status.lower() != 'success':
+        return out
+    legacy_ttml = payload.get('ttml')
+    if isinstance(legacy_ttml, str) and legacy_ttml.strip():
+        out.append((_am_catalog_id(payload.get('lyricsId')), legacy_ttml))
+    data = payload.get('data')
+    if isinstance(data, list):
+        for resource in data:
+            if not isinstance(resource, dict):
+                continue
+            if str(resource.get('type') or '') not in ('syllable-lyrics', 'lyrics'):
+                continue
+            rid = str(resource.get('id') or '')
+            if not rid or not (rid.isascii() and rid.isdigit()):
+                continue
+            attrs = resource.get('attributes') if isinstance(resource.get('attributes'), dict) else {}
+            play = attrs.get('playParams') if isinstance(attrs.get('playParams'), dict) else {}
+            cid = str(play.get('catalogId') or '')
+            if cid and cid != rid:
+                continue
+            seen = set()
+            for key in ('ttmlLocalizations', 'ttml'):
+                ttml = attrs.get(key)
+                if isinstance(ttml, str) and ttml.strip() and ttml not in seen:
+                    seen.add(ttml)
+                    out.append((rid, ttml))
+    return out
+
+
+def _am_cache_files(roots):
+    files = []
+    for root in roots or []:
+        if not root or not os.path.isdir(root):
+            continue
+        try:
+            for dirpath, _dirnames, filenames in os.walk(root):
+                for name in filenames:
+                    if not _AM_CACHE_FILE_RE.match(name):
+                        continue
+                    path = os.path.join(dirpath, name)
+                    try:
+                        stat = os.stat(path)
+                    except OSError:
+                        continue
+                    if stat.st_size <= 0 or stat.st_size > _AM_CACHE_MAX_FILE_BYTES:
+                        continue
+                    files.append((int(stat.st_mtime_ns), path, int(stat.st_size)))
+        except OSError:
+            continue
+    files.sort(reverse=True)
+    return files[:_AM_CACHE_MAX_FILES]
+
+
+def _am_file_candidates(path, mtime_ns, size):
+    with _AM_CACHE_INDEX_LOCK:
+        entry = _AM_CACHE_INDEX.get(path)
+        if entry and entry.get('mtime_ns') == mtime_ns and entry.get('size') == size:
+            return entry.get('items') or []
+    items = []
+    payload = None
+    try:
+        with open(path, 'r', encoding='utf-8-sig') as handle:
+            payload = json.load(handle)
+    except Exception:
+        payload = None
+    if payload is not None:
+        try:
+            seen_lrc = set()
+            for track_id, ttml in _am_extract_lyrics_payload(payload):
+                parsed = _am_ttml_to_lrc(ttml)
+                if not parsed:
+                    continue
+                if parsed['lrc'] in seen_lrc:
+                    continue
+                seen_lrc.add(parsed['lrc'])
+                items.append({
+                    'track_id': str(track_id or ''),
+                    'lrc': parsed['lrc'],
+                    'duration_ms': int(parsed.get('duration_ms') or 0),
+                    'lines': int(parsed.get('lines') or 0),
+                })
+        except Exception:
+            items = []
+    with _AM_CACHE_INDEX_LOCK:
+        if len(_AM_CACHE_INDEX) > 512:
+            _AM_CACHE_INDEX.clear()
+        _AM_CACHE_INDEX[path] = {'mtime_ns': mtime_ns, 'size': size, 'items': items}
+    return items
+
+
+def _am_select_candidate(files, duration_ms=0, position_ms=None):
+    duration_ms = int(duration_ms or 0)
+    pos = None if position_ms is None else max(0, int(position_ms))
+    best = None
+    for mtime_ns, path, size in files:
+        for item in _am_file_candidates(path, mtime_ns, size):
+            lyric_dur = int(item.get('duration_ms') or 0)
+            if duration_ms > 0 and lyric_dur > 0 and lyric_dur > duration_ms + _AM_TIMELINE_SLACK_MS:
+                continue
+            if pos is not None and pos > 10000 and lyric_dur > 0 and pos > lyric_dur + _AM_TIMELINE_SLACK_MS:
+                continue
+            if duration_ms > 0 and lyric_dur > 0:
+                gap = abs(lyric_dur - duration_ms)
+                near = 1 if gap <= max(_AM_TIMELINE_SLACK_MS, int(duration_ms * 0.02)) else 0
+                score = (near, -gap, int(mtime_ns))
+            else:
+                score = (1, -(10 ** 9), int(mtime_ns))
+            if best is None or score > best[0]:
+                best = (score, {
+                    'lrc': item['lrc'],
+                    'duration_ms': lyric_dur or duration_ms,
+                    'track_id': str(item.get('track_id') or ''),
+                    'path': path,
+                    'mtime_ns': int(mtime_ns),
+                    'lines': int(item.get('lines') or 0),
+                })
+    return best[1] if best else None
+
+
+def _am_fetch_local(song='', artist='', duration_ms=0, position_ms=None):
+    roots = _am_cache_roots()
+    files = _am_cache_files(roots)
+    if not files:
+        return None
+    return _am_select_candidate(files, duration_ms=duration_ms, position_ms=position_ms)
+
+
+def _am_record_media_probe(state):
+    try:
+        state = state or {}
+        dur = int(state.get('duration_ms') or 0)
+        pos = state.get('position_ms')
+        pos = None if pos is None else max(0, int(pos))
+        _AM_MEDIA_PROBE['mono'] = time.monotonic()
+        if dur > 0:
+            _AM_MEDIA_PROBE['duration_ms'] = dur
+        if pos is not None:
+            _AM_MEDIA_PROBE['position_ms'] = pos
+    except Exception:
+        pass
+
+
+def _am_probe_snapshot(max_age_s=6.0):
+    try:
+        if time.monotonic() - float(_AM_MEDIA_PROBE.get('mono') or 0.0) <= float(max_age_s):
+            return dict(_AM_MEDIA_PROBE)
+    except Exception:
+        pass
+    return {}
+
+
+def _limbus_am_cache_search(song_name, artist='', source='网易云', trans_only=False,
+                            provider_track_id=None, provider_duration_ms=0, prefer_precise=True,
+                            provider_locked=False, require_translation_pair=False):
+    previous = globals().get('_AM_SEARCH_PRE')
+    if not callable(previous):
+        return None, 0
+    kwargs = {
+        'provider_track_id': provider_track_id,
+        'provider_duration_ms': provider_duration_ms,
+        'prefer_precise': prefer_precise,
+    }
+    if bool(provider_locked):
+        kwargs['provider_locked'] = True
+    if bool(require_translation_pair):
+        kwargs['require_translation_pair'] = True
+
+    def _original():
+        return previous(song_name, artist, source, trans_only, **kwargs)
+
+    try:
+        active_player = _h26_active_player() if callable(globals().get('_h26_active_player')) else ''
+    except Exception:
+        active_player = ''
+    if active_player != 'Apple Music' or bool(trans_only) or bool(provider_locked) or bool(require_translation_pair):
+        return _original()
+
+    hit = None
+    try:
+        probe = _am_probe_snapshot()
+        expected_ms = int(provider_duration_ms or probe.get('duration_ms') or 0)
+        position_ms = probe.get('position_ms') if probe else None
+        hit = _am_fetch_local(song_name, artist, expected_ms, position_ms)
+    except Exception as exc:
+        hit = None
+        try:
+            write_error_log('Apple Music本地缓存歌词读取失败', exc)
+        except Exception:
+            pass
+    if not hit:
+        return _original()
+
+    expected_ms = int(provider_duration_ms or 0)
+    try:
+        LyricSearchEngine._set_provider_meta(
+            source=str(source or ''), lyric_payload_source='Apple Music',
+            am_local_cache=True, am_cache_track_id=str(hit.get('track_id') or ''),
+            am_cache_file=os.path.basename(str(hit.get('path') or '')),
+            am_cache_duration_ms=int(hit.get('duration_ms') or 0),
+        )
+        LyricSearchEngine.last_error = ''
+    except Exception:
+        pass
+    try:
+        write_error_log('Apple Music本地缓存歌词命中', detail=(
+            f'song={song_name} | artist={artist} | track_id={hit.get("track_id") or "<none>"} | '
+            f'cache={os.path.basename(str(hit.get("path") or ""))} | duration={int(hit.get("duration_ms") or 0)}ms | '
+            f'lines={int(hit.get("lines") or 0)} | provider-network=skip'))
+    except Exception:
+        pass
+    return str(hit.get('lrc') or ''), int(hit.get('duration_ms') or expected_ms or 0)
+
+
+def _am_install_local_cache_search():
+    global _AM_SEARCH_PRE
+    current = getattr(LyricSearchEngine, 'search', None)
+    if not callable(current):
+        return False
+    if getattr(current, '_limbus_layer', '') == 'AMLC':
+        return False
+    _AM_SEARCH_PRE = current
+    LyricSearchEngine.search = staticmethod(_limbus_am_cache_search)
+    return True
+
+
+try:
+    _AM_INSTALLED = _am_install_local_cache_search()
+    if _AM_INSTALLED:
+        LyricSearchEngine.search._limbus_layer = 'AMLC'
+        LyricSearchEngine.search._limbus_policy = (
+            'Apple Music local TTML cache first; provider search fallback when no cached lyric matches'
+        )
+except Exception as _am_install_exc:
+    try:
+        write_error_log('Apple Music本地缓存歌词源安装失败', _am_install_exc)
+    except Exception:
+        pass
+
+
+def _limbus_am_activate():
+    """Idempotent re-assertion: keep AMLC outermost after every late patch."""
+    try:
+        current = getattr(LyricSearchEngine, 'search', None)
+        if callable(current) and getattr(current, '_limbus_layer', '') == 'AMLC':
+            return True
+        return bool(_am_install_local_cache_search())
+    except Exception:
+        return False
+
+
+try:
+    _limbus_am_activate()
+except Exception:
+    pass
 
 if __name__ == "__main__":
     if '--v137-semantic-fixture' in sys.argv:

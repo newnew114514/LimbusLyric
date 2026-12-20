@@ -86916,7 +86916,7 @@ def _limbus_am_cache_search(song_name, artist='', source='网易云', trans_only
             probe = _am_probe_snapshot()
             expected_ms = int(provider_duration_ms or probe.get('duration_ms') or 0)
             position_ms = probe.get('position_ms') if probe else None
-            lookup_ids = _am_lookup_track_ids(song_name, artist)
+            lookup_ids = _am_lookup_track_ids(song_name, artist, expected_ms)
             hit = _am_select_candidate(
                 files, duration_ms=expected_ms, position_ms=position_ms, allowed_ids=lookup_ids
             )
@@ -87012,17 +87012,25 @@ def _am_norm_key(text):
     return re.sub(r'[\s\W_]+', '', str(text or '').casefold())
 
 
-def _am_lookup_track_ids(song, artist):
+def _am_artist_tokens(text):
+    return {tok for tok in re.findall(r'[a-z0-9]+|[\u3400-\u9fff]+', str(text or '').casefold()) if len(tok) >= 2}
+
+
+def _am_lookup_track_ids(song, artist, duration_ms=0):
     """Resolve the playing song to Apple Music catalog song IDs via the free iTunes Search API.
 
     Cache files carry no title/artist, only the catalog song ID and the TTML timeline, so this
     lookup is what lets a cached lyric be tied to the exact Apple Music song being played.
-    Returns an empty set when the lookup fails or the song is not found (heuristic fallback).
+    An exact localized title match is preferred.  Apple's catalog metadata can be stored in
+    another language (e.g. an English track name for a Chinese song), so a row also matches
+    when its duration agrees with the playing track (within max(1.5s, 1%)) and the artist
+    names share a token.  Returns an empty set when the lookup fails or the song is not found.
     """
     title = str(song or '').strip()
     artist_name = _am_clean_artist(artist)
     if not title:
         return set()
+    duration_ms = int(duration_ms or 0)
     key = (_am_norm_key(title), _am_norm_key(artist_name))
     cached = _AM_TRACK_ID_CACHE.get(key)
     if isinstance(cached, (set, frozenset)):
@@ -87031,27 +87039,44 @@ def _am_lookup_track_ids(song, artist):
     try:
         resp = requests.get(
             'https://itunes.apple.com/search',
-            params={'term': f'{title} {artist_name}'.strip(), 'entity': 'song', 'limit': 15},
+            params={'term': f'{title} {artist_name}'.strip(), 'entity': 'song', 'limit': 25},
             timeout=2.5,
         )
         payload = resp.json() if resp is not None and resp.status_code == 200 else {}
         want_title = _am_norm_key(title)
-        want_artist = _am_norm_key(artist_name)
+        want_artist_key = _am_norm_key(artist_name)
+        want_artist_tokens = _am_artist_tokens(artist_name)
+        dur_tol = max(1500, int(duration_ms * 0.01)) if duration_ms > 0 else 0
         for row in (payload or {}).get('results') or []:
             rid = str(row.get('trackId') or '')
             if not rid.isdigit():
                 continue
-            if _am_norm_key(row.get('trackName')) != want_title:
+            rtitle = _am_norm_key(row.get('trackName'))
+            rartist_key = _am_norm_key(row.get('artistName'))
+            artist_ok = (not want_artist_key) or (not rartist_key) or (
+                want_artist_key in rartist_key or rartist_key in want_artist_key
+            )
+            if not artist_ok and want_artist_tokens:
+                artist_ok = bool(want_artist_tokens & _am_artist_tokens(row.get('artistName')))
+            if not artist_ok:
                 continue
-            rartist = _am_norm_key(row.get('artistName'))
-            if want_artist and rartist and want_artist not in rartist and rartist not in want_artist:
+            if rtitle == want_title:
+                ids.add(rid)
                 continue
-            ids.add(rid)
+            if duration_ms > 0:
+                try:
+                    rmillis = int(row.get('trackTimeMillis') or 0)
+                except Exception:
+                    rmillis = 0
+                if rmillis > 0 and abs(rmillis - duration_ms) <= dur_tol:
+                    ids.add(rid)
     except Exception:
         ids = set()
     if ids:
         _AM_TRACK_ID_CACHE[key] = frozenset(ids)
     return ids
+
+
 
 
 def _am_process_alive(names):

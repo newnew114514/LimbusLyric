@@ -665,7 +665,7 @@ SAFE_RANDOM_FONT_BY_SCRIPT = {
     'western': SAFE_RANDOM_FONT_PREFERRED,
     'other': ('Segoe UI', 'Arial', 'Noto Sans') + SAFE_RANDOM_FONT_PREFERRED,
 }
-PLAYER_BUILTIN_ORDER = ('网易云音乐', 'QQ音乐', '酷狗音乐', 'Spotify')
+PLAYER_BUILTIN_ORDER = ('网易云音乐', 'QQ音乐', '酷狗音乐', 'Spotify', 'Apple Music')
 LYRIC_SOURCE_ORDER = ('网易云', 'QQ音乐', '酷狗')
 ENTRANCE_EFFECT_VALUES = ('smart', 'soft', 'typewriter', 'rise', 'slide', 'bounce', 'token')
 # v110 legacy values are preserved by the A/B flag inside _entrance_attack_profile.
@@ -2132,6 +2132,13 @@ DEFAULT_PLAYERS = {
     },
     "Spotify": {
         "process": "spotify.exe",
+        "pattern": r'^(.+?)\s*[-–—－]\s*(.+?)$'
+    },
+    "Apple Music": {
+        # Apple Music for Windows (Microsoft Store package AppleInc.AppleMusicWin)
+        # exposes a standard Windows media session; playback state/position come from
+        # GSMTC and lyrics are matched through the NetEase/QQ/KuGou providers.
+        "process": "AppleMusic.exe",
         "pattern": r'^(.+?)\s*[-–—－]\s*(.+?)$'
     }
 }
@@ -40665,7 +40672,11 @@ class ControlPanel(QWidget):
             bool(getattr(self, '_zero_touch_first_attach_pending', False)) or
             bool(getattr(self, '_player_dead_waiting_reopen', False))
         ):
-            return
+            # GSMTC-local players (Spotify / Apple Music) have no built-in process-liveness
+            # probe; their identity comes from a source-affine Windows media session, so the
+            # built-in UNKNOWN-epoch guard must not stall their first attach.
+            if str(self.player_combo.currentText() or '') not in ('Spotify', 'Apple Music'):
+                return
         song, artist = self._detected_player_track()
         if not song:
             return
@@ -46209,13 +46220,31 @@ MediaSessionSync._guard_auto_local_handoff = _h13_guard_auto_local_handoff
 
 _LIMBUS_H13_ZERO_TOUCH_PRE = ControlPanel._arm_zero_touch_selected_player
 
+# Windows GSMTC-local players: no vendor login/API is used; playback state and position
+# come from the player's own Windows media session and lyrics come from the selected
+# lyric provider (NetEase / QQ / KuGou).
+_H13_GSMTC_LOCAL_PLAYERS = ('Spotify', 'Apple Music')
+
+
+def _h13_selected_gsmtc_process(self, player_name):
+    default = 'spotify.exe' if str(player_name) == 'Spotify' else 'AppleMusic.exe'
+    try:
+        return str((self.players.get(player_name, {}) or {}).get('process') or default)
+    except Exception:
+        return default
+
+
 def _h13_arm_zero_touch_selected_player(self):
-    if str(self.player_combo.currentText() or '')!='Spotify': return _LIMBUS_H13_ZERO_TOUCH_PRE(self)
+    player_name = str(self.player_combo.currentText() or '')
+    if player_name not in _H13_GSMTC_LOCAL_PLAYERS: return _LIMBUS_H13_ZERO_TOUCH_PRE(self)
     if not BUILTIN_ZERO_TOUCH_BOOTSTRAP_ENABLED or self._is_started or not self.auto_track_check.isChecked(): return
-    process_name=str((self.players.get('Spotify',{}) or {}).get('process') or 'spotify.exe')
-    self.media_sync.start(process_name); self._is_started=True; self._auto_armed=True; self._zero_touch_armed=True; self._zero_touch_player='Spotify'; self._zero_touch_first_attach_pending=bool(not self._loaded_track_key or str(getattr(self,'_loaded_player',''))!='Spotify'); self._zero_touch_armed_mono=time.monotonic()
-    self.status.setText('状态：Spotify 自动读词已就绪；使用 Windows 本地媒体会话同步，不需要 Spotify 登录授权')
-    try: write_error_log('Spotify零操作启动已武装',detail=f'process=spotify.exe | first_attach={int(self._zero_touch_first_attach_pending)} | authority=GSMTC-local-only')
+    process_name = _h13_selected_gsmtc_process(self, player_name)
+    self.media_sync.start(process_name); self._is_started=True; self._auto_armed=True; self._zero_touch_armed=True; self._zero_touch_player=player_name; self._zero_touch_first_attach_pending=bool(not self._loaded_track_key or str(getattr(self,'_loaded_player',''))!=player_name); self._zero_touch_armed_mono=time.monotonic()
+    if player_name == 'Spotify':
+        self.status.setText('状态：Spotify 自动读词已就绪；使用 Windows 本地媒体会话同步，不需要 Spotify 登录授权')
+    else:
+        self.status.setText('状态：Apple Music 自动读词已就绪；使用 Windows 本地媒体会话同步，歌词由所选歌词源补全')
+    try: write_error_log(f'{player_name}零操作启动已武装',detail=f'process={process_name} | first_attach={int(self._zero_touch_first_attach_pending)} | authority=GSMTC-local-only')
     except Exception: pass
     QTimer.singleShot(80,self._monitor_track_change)
 ControlPanel._arm_zero_touch_selected_player = _h13_arm_zero_touch_selected_player
@@ -46223,14 +46252,15 @@ ControlPanel._arm_zero_touch_selected_player = _h13_arm_zero_touch_selected_play
 _LIMBUS_H13_WARMUP_PRE = ControlPanel._warmup_selected_player
 
 def _h13_warmup_selected_player(self):
-    if str(self.player_combo.currentText() or '')!='Spotify': return _LIMBUS_H13_WARMUP_PRE(self)
+    player_name = str(self.player_combo.currentText() or '')
+    if player_name not in _H13_GSMTC_LOCAL_PLAYERS: return _LIMBUS_H13_WARMUP_PRE(self)
     try:
-        process_name='spotify.exe'; switched=bool(getattr(self,'_zero_touch_armed',False) and str(getattr(self,'_zero_touch_player','') or '')!='Spotify')
+        process_name = _h13_selected_gsmtc_process(self, player_name); switched=bool(getattr(self,'_zero_touch_armed',False) and str(getattr(self,'_zero_touch_player','') or '')!=player_name)
         if switched:
             self._zero_touch_armed=False; self._zero_touch_player=''; self._zero_touch_first_attach_pending=False; self._is_started=False; self._auto_armed=False
         self.media_sync.start(process_name)
         if self.auto_track_check.isChecked(): QTimer.singleShot(0,self._arm_zero_touch_selected_player)
-    except Exception as exc: write_error_log('Spotify同步预热失败',exc)
+    except Exception as exc: write_error_log(f'{player_name}同步预热失败',exc)
 ControlPanel._warmup_selected_player = _h13_warmup_selected_player
 
 _LIMBUS_H13_MANUAL_IDENTITY_PRE = ControlPanel._manual_fetch_identity_worker
@@ -46281,17 +46311,23 @@ ControlPanel._manual_fetch_identity_worker = _h13_manual_fetch_identity_worker
 _LIMBUS_H13_DETECTED_PRE = ControlPanel._detected_player_track
 
 def _h13_detected_player_track(self):
-    if str(self.player_combo.currentText() or '')!='Spotify':
+    player_name=str(self.player_combo.currentText() or '')
+    if player_name not in _H13_GSMTC_LOCAL_PLAYERS:
         return _LIMBUS_H13_DETECTED_PRE(self)
-    # Avoid even queuing the generic title/window discovery lane for Spotify. The selected
-    # spotify.exe GSMTC session is the sole canonical identity witness in H13.
+    # Avoid even queuing the generic title/window discovery lane for GSMTC-local players.
+    # The selected player's own Windows media session is the sole canonical identity witness.
     try:
         state=self.media_sync.snapshot() or {}
+        try: _am_record_media_probe(state)
+        except Exception: pass
         song=str(state.get('media_title') or '').strip()
         artist=str(state.get('media_artist') or '').strip()
         source=str(state.get('media_source') or '')
-        process_name=str((self.players.get('Spotify',{}) or {}).get('process') or 'spotify.exe')
-        shell={'spotify','spotify music','spotify premium','spotify free'}
+        process_name=_h13_selected_gsmtc_process(self, player_name)
+        if player_name=='Spotify':
+            shell={'spotify','spotify music','spotify premium','spotify free'}
+        else:
+            shell={'applemusic','applemusicpreview','音乐'}
         if (song and len(song)<180 and _clean_name(song).casefold() not in shell and
                 self.media_sync._source_matches_process_hint(source,process_name)):
             return song,artist
@@ -47949,6 +47985,7 @@ def _h26_player_process_stems(player_name):
         '网易云音乐': {'cloudmusic'},
         '酷狗音乐': {'kgmusic', 'kugou'},
         'Spotify': {'spotify'},
+        'Apple Music': {'applemusic'},
     }.get(name, set())
 
 
@@ -86393,6 +86430,762 @@ def _v137_run_semantic_fixture_cli(argv=None):
         sys.stdout.flush()
     return 0
 
+
+# ==================== Apple Music local lyric cache (Windows client) ====================
+# The Windows Apple Music client caches the official TTML lyrics it downloads under
+#   %LOCALAPPDATA%\Packages\AppleInc.AppleMusicWin_nzyj5cx40ttqa\AC\INetCache
+# as ttmlLyrics[N].json / syllable-lyrics[N].json.  Each JSON wraps the TTML payload
+# (word-level timing, optional translations/romanizations).  When Apple Music is the
+# selected player we read this local cache first and convert TTML into the same
+# Enhanced-LRC word-clock text this app already renders; if no cached lyric fits the
+# current track, the original provider search (NetEase / QQ / KuGou) runs unchanged.
+# No Apple account token or network request is used.
+import xml.etree.ElementTree as _am_ET
+
+_AM_CACHE_PACKAGE = 'AppleInc.AppleMusicWin_nzyj5cx40ttqa'
+_AM_CACHE_FILE_RE = re.compile(r'^(?:ttmlLyrics|syllable-lyrics)\[\d+\]\.json$', re.I)
+_AM_CACHE_MAX_FILE_BYTES = 8 * 1024 * 1024
+_AM_CACHE_MAX_FILES = 64
+_AM_TIMELINE_SLACK_MS = 4000
+_AM_CACHE_ROOT_OVERRIDE = None
+
+_AM_MEDIA_PROBE = {'mono': 0.0, 'duration_ms': 0, 'position_ms': None}
+_AM_CACHE_INDEX = {}
+_AM_CACHE_INDEX_LOCK = threading.Lock()
+_AM_SEARCH_PRE = None
+_AM_SKIP_ROLES = ('x-translation', 'x-romanization', 'x-bg', 'x-bgmain')
+
+
+def _am_cache_roots():
+    override = globals().get('_AM_CACHE_ROOT_OVERRIDE')
+    if override:
+        return [str(override)]
+    local = str(os.environ.get('LOCALAPPDATA') or '').strip()
+    if not local:
+        return []
+    packages = os.path.join(local, 'Packages')
+    roots = []
+    exact = os.path.join(packages, _AM_CACHE_PACKAGE, 'AC', 'INetCache')
+    if os.path.isdir(exact):
+        roots.append(exact)
+    else:
+        try:
+            for name in sorted(os.listdir(packages)):
+                if str(name).lower().startswith('appleinc.applemusicwin'):
+                    candidate = os.path.join(packages, name, 'AC', 'INetCache')
+                    if os.path.isdir(candidate):
+                        roots.append(candidate)
+        except OSError:
+            pass
+    return roots
+
+
+def _am_parse_time_ms(value):
+    if value is None:
+        return None
+    text = str(value).strip().replace(',', '.')
+    if not text:
+        return None
+    m = re.match(r'^(\d+):(\d{1,2}):(\d{1,2}(?:\.\d+)?)$', text)
+    if m:
+        try:
+            return int(round((int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))) * 1000))
+        except Exception:
+            return None
+    m = re.match(r'^(\d+):(\d{1,2}(?:\.\d+)?)$', text)
+    if m:
+        try:
+            return int(round((int(m.group(1)) * 60 + float(m.group(2))) * 1000))
+        except Exception:
+            return None
+    m = re.match(r'^(\d+(?:\.\d+)?)(ms|s|m|h)?$', text, re.I)
+    if m:
+        try:
+            unit = (m.group(2) or 's').lower()
+            return int(round(float(m.group(1)) * {'ms': 1.0, 's': 1000.0, 'm': 60000.0, 'h': 3600000.0}[unit]))
+        except Exception:
+            return None
+    return None
+
+
+def _am_xml_local(tag):
+    return str(tag or '').rsplit('}', 1)[-1].lower()
+
+
+def _am_xml_attr(element, name):
+    target = str(name or '').lower()
+    for key, val in (getattr(element, 'attrib', None) or {}).items():
+        if str(key).rsplit('}', 1)[-1].lower() == target:
+            return str(val)
+    return ''
+
+
+def _am_span_role(element):
+    return _am_xml_attr(element, 'role').strip().lower()
+
+
+def _am_norm_text(text):
+    return re.sub(r'\s+', ' ', str(text or '')).strip()
+
+
+def _am_is_cjk_char(ch):
+    return bool(ch) and (
+        '\u2e80' <= ch <= '\u9fff' or '\uff00' <= ch <= '\uffef' or '\u3000' <= ch <= '\u303f'
+    )
+
+
+_AM_CLOSING_PUNCT = set(',.!?;:)]}%\'"…，。！？；：、）」』】》')
+
+
+def _am_join_separator(prev_text, next_text):
+    if not prev_text or not next_text:
+        return ''
+    a = prev_text[-1]
+    b = next_text[0]
+    if a.isspace() or b.isspace():
+        return ''
+    if _am_is_cjk_char(a) and _am_is_cjk_char(b):
+        return ''
+    if b in _AM_CLOSING_PUNCT:
+        return ''
+    return ' '
+
+
+def _am_ttml_to_lrc(ttml_text):
+    """Convert Apple Music TTML into Enhanced-LRC text.  Returns a dict or None.
+
+    Output line shape matches the app's existing YRC/QRC/KRC conversion:
+        [mm:ss.mmm]<mm:ss.mmm>word <mm:ss.mmm>word<mm:ss.mmm>
+    Lines without word clocks fall back to ordinary line-LRC rows.
+    """
+    raw = str(ttml_text or '').strip().lstrip('\ufeff')
+    if not raw or '<' not in raw:
+        return None
+    root = None
+    for attempt in (raw,):
+        try:
+            root = _am_ET.fromstring(attempt.encode('utf-8'))
+            break
+        except Exception:
+            idx = attempt.find('<tt')
+            if idx > 0:
+                try:
+                    root = _am_ET.fromstring(attempt[idx:].encode('utf-8'))
+                except Exception:
+                    root = None
+            if root is None:
+                continue
+    if root is None:
+        return None
+
+    body = None
+    for element in root.iter():
+        if _am_xml_local(element.tag) == 'body':
+            body = element
+            break
+    timeline_dur = _am_parse_time_ms(_am_xml_attr(body, 'dur')) if body is not None else None
+
+    container = body if body is not None else root
+    rows = []  # (line_start_ms, line_text)
+    max_end = 0
+    for p in container.iter():
+        if _am_xml_local(p.tag) != 'p':
+            continue
+        p_role = _am_span_role(p)
+        if p_role in _AM_SKIP_ROLES:
+            continue
+        p_start = _am_parse_time_ms(_am_xml_attr(p, 'begin'))
+        p_end = _am_parse_time_ms(_am_xml_attr(p, 'end'))
+
+        words = []  # [start_ms, end_ms, text]
+
+        def _walk(element):
+            lead = _am_norm_text(getattr(element, 'text', ''))
+            if lead:
+                words.append([None, None, lead])
+            for child in list(element):
+                tag = _am_xml_local(child.tag)
+                role = _am_span_role(child)
+                if tag == 'span' and role not in _AM_SKIP_ROLES:
+                    has_span_child = any(
+                        _am_xml_local(gc.tag) == 'span' and _am_span_role(gc) not in _AM_SKIP_ROLES
+                        for gc in list(child)
+                    )
+                    if has_span_child:
+                        _walk(child)
+                    else:
+                        text = _am_norm_text(''.join(child.itertext()))
+                        if text:
+                            words.append([
+                                _am_parse_time_ms(_am_xml_attr(child, 'begin')),
+                                _am_parse_time_ms(_am_xml_attr(child, 'end')),
+                                text,
+                            ])
+                elif tag == 'span' and role not in ('',) and _am_norm_text(getattr(child, 'tail', '')):
+                    pass
+                tail = _am_norm_text(getattr(child, 'tail', ''))
+                if tail and tag != 'span':
+                    words.append([None, None, tail])
+                elif tail and tag == 'span' and _am_norm_text(''.join(child.itertext())):
+                    # Spaces/tails between timed word spans are implied by the join rule.
+                    pass
+
+        _walk(p)
+        words = [w for w in words if str(w[2] or '').strip()]
+        if not words:
+            continue
+
+        timed = any(w[0] is not None for w in words)
+        if not timed:
+            line_start = p_start
+            if line_start is None:
+                continue
+            plain = ''
+            for i, w in enumerate(words):
+                if i:
+                    plain += _am_join_separator(plain, w[2])
+                plain += w[2]
+            if not plain:
+                continue
+            rows.append((int(line_start), f'[{_format_lrc_ms(line_start)}]{plain}'))
+            if p_end is not None:
+                max_end = max(max_end, int(p_end))
+            continue
+
+        if p_start is None:
+            p_start = next((int(w[0]) for w in words if w[0] is not None), None)
+        if p_start is None:
+            continue
+        cursor = int(p_start)
+        for i, w in enumerate(words):
+            if w[0] is None:
+                w[0] = cursor
+            if w[1] is None or w[1] < w[0]:
+                nxt = next((int(w2[0]) for w2 in words[i + 1:] if w2[0] is not None), None)
+                w[1] = nxt if nxt is not None else (p_end if p_end is not None else w[0] + 1200)
+            cursor = int(w[1])
+
+        parts = [f'[{_format_lrc_ms(p_start)}]']
+        for i, w in enumerate(words):
+            sep = _am_join_separator(w[2], words[i + 1][2]) if i + 1 < len(words) else ''
+            parts.append(f'<{_format_lrc_ms(w[0])}>{w[2]}{sep}')
+        last_end = int(words[-1][1]) if words[-1][1] is not None else None
+        if last_end is not None and last_end > int(p_start):
+            parts.append(f'<{_format_lrc_ms(last_end)}>')
+            max_end = max(max_end, last_end)
+        rows.append((int(p_start), ''.join(parts)))
+
+    if not rows:
+        return None
+    rows.sort(key=lambda item: item[0])
+    lrc = '\n'.join(text for _start, text in rows).strip()
+    if not lrc:
+        return None
+    duration_ms = int(timeline_dur or 0) or int(max_end or 0)
+    return {'lrc': lrc, 'duration_ms': duration_ms, 'lines': len(rows)}
+
+
+def _am_catalog_id(lyrics_id):
+    text = str(lyrics_id or '')
+    if not text.startswith('AP_'):
+        return ''
+    main, _, suffix = text[3:].partition('-')
+    if not main or not (main.isascii() and main.isdigit()):
+        return ''
+    if suffix:
+        if not suffix[0].isalpha() or not all(ch.isascii() and (ch.isalnum() or ch == '-') for ch in suffix):
+            return ''
+    return main
+
+
+def _am_extract_lyrics_payload(payload):
+    """Yield (track_id, ttml) pairs from a cached JSON payload (legacy or 1.7 JSON:API)."""
+    out = []
+    if not isinstance(payload, dict):
+        return out
+    status = payload.get('status')
+    if isinstance(status, str) and status and status.lower() != 'success':
+        return out
+    legacy_ttml = payload.get('ttml')
+    if isinstance(legacy_ttml, str) and legacy_ttml.strip():
+        out.append((_am_catalog_id(payload.get('lyricsId')), legacy_ttml))
+    data = payload.get('data')
+    if isinstance(data, list):
+        for resource in data:
+            if not isinstance(resource, dict):
+                continue
+            if str(resource.get('type') or '') not in ('syllable-lyrics', 'lyrics'):
+                continue
+            rid = str(resource.get('id') or '')
+            if not rid or not (rid.isascii() and rid.isdigit()):
+                continue
+            attrs = resource.get('attributes') if isinstance(resource.get('attributes'), dict) else {}
+            play = attrs.get('playParams') if isinstance(attrs.get('playParams'), dict) else {}
+            cid = str(play.get('catalogId') or '')
+            if cid and cid != rid:
+                continue
+            seen = set()
+            for key in ('ttmlLocalizations', 'ttml'):
+                ttml = attrs.get(key)
+                if isinstance(ttml, str) and ttml.strip() and ttml not in seen:
+                    seen.add(ttml)
+                    out.append((rid, ttml))
+    return out
+
+
+def _am_cache_files(roots):
+    files = []
+    for root in roots or []:
+        if not root or not os.path.isdir(root):
+            continue
+        try:
+            for dirpath, _dirnames, filenames in os.walk(root):
+                for name in filenames:
+                    if not _AM_CACHE_FILE_RE.match(name):
+                        continue
+                    path = os.path.join(dirpath, name)
+                    try:
+                        stat = os.stat(path)
+                    except OSError:
+                        continue
+                    if stat.st_size <= 0 or stat.st_size > _AM_CACHE_MAX_FILE_BYTES:
+                        continue
+                    files.append((int(stat.st_mtime_ns), path, int(stat.st_size)))
+        except OSError:
+            continue
+    files.sort(reverse=True)
+    return files[:_AM_CACHE_MAX_FILES]
+
+
+def _am_file_candidates(path, mtime_ns, size):
+    with _AM_CACHE_INDEX_LOCK:
+        entry = _AM_CACHE_INDEX.get(path)
+        if entry and entry.get('mtime_ns') == mtime_ns and entry.get('size') == size:
+            return entry.get('items') or []
+    items = []
+    payload = None
+    try:
+        with open(path, 'r', encoding='utf-8-sig') as handle:
+            payload = json.load(handle)
+    except Exception:
+        payload = None
+    if payload is not None:
+        try:
+            seen_lrc = set()
+            for track_id, ttml in _am_extract_lyrics_payload(payload):
+                parsed = _am_ttml_to_lrc(ttml)
+                if not parsed:
+                    continue
+                if parsed['lrc'] in seen_lrc:
+                    continue
+                seen_lrc.add(parsed['lrc'])
+                items.append({
+                    'track_id': str(track_id or ''),
+                    'lrc': parsed['lrc'],
+                    'duration_ms': int(parsed.get('duration_ms') or 0),
+                    'lines': int(parsed.get('lines') or 0),
+                })
+        except Exception:
+            items = []
+    with _AM_CACHE_INDEX_LOCK:
+        if len(_AM_CACHE_INDEX) > 512:
+            _AM_CACHE_INDEX.clear()
+        _AM_CACHE_INDEX[path] = {'mtime_ns': mtime_ns, 'size': size, 'items': items}
+    return items
+
+
+def _am_select_candidate(files, duration_ms=0, position_ms=None, allowed_ids=None):
+    duration_ms = int(duration_ms or 0)
+    pos = None if position_ms is None else max(0, int(position_ms))
+    allowed = {str(x).strip() for x in (allowed_ids or set()) if str(x or '').strip()}
+    candidates = []
+    for mtime_ns, path, size in files:
+        for item in _am_file_candidates(path, mtime_ns, size):
+            candidates.append((int(mtime_ns), path, item))
+    if not candidates:
+        return None
+
+    def _pack(mtime_ns, path, item):
+        return {
+            'lrc': item['lrc'],
+            'duration_ms': int(item.get('duration_ms') or duration_ms or 0),
+            'track_id': str(item.get('track_id') or ''),
+            'path': path,
+            'mtime_ns': int(mtime_ns),
+            'lines': int(item.get('lines') or 0),
+        }
+
+    if allowed:
+        # The catalog song ID is the authoritative identity: accept only a cached lyric whose
+        # catalog id matches the playing Apple Music song.
+        matched = [row for row in candidates if str(row[2].get('track_id') or '') in allowed]
+        if not matched:
+            return None
+        matched.sort(key=lambda row: -row[0])
+        return _pack(*matched[0])
+
+    # Fallback when the catalog lookup was unavailable: only accept a single unambiguous
+    # cached lyric.  Several different cached songs fitting the duration window is ambiguous
+    # and must fall back to the network providers instead of guessing.
+    valid = []
+    for mtime_ns, path, item in candidates:
+        lyric_dur = int(item.get('duration_ms') or 0)
+        if duration_ms > 0:
+            if lyric_dur <= 0:
+                continue
+            if lyric_dur > duration_ms + _AM_TIMELINE_SLACK_MS:
+                continue
+            if pos is not None and pos > 12000 and pos > lyric_dur + _AM_TIMELINE_SLACK_MS:
+                continue
+        valid.append((mtime_ns, path, item))
+    if not valid:
+        return None
+    identities = {(str(it.get('track_id') or ''), int(it.get('duration_ms') or 0)) for _m, _p, it in valid}
+    if len(identities) != 1:
+        return None
+    valid.sort(key=lambda row: -row[0])
+    return _pack(*valid[0])
+
+
+def _am_fetch_local(song='', artist='', duration_ms=0, position_ms=None, allowed_ids=None):
+    roots = _am_cache_roots()
+    files = _am_cache_files(roots)
+    if not files:
+        return None
+    return _am_select_candidate(
+        files, duration_ms=duration_ms, position_ms=position_ms, allowed_ids=allowed_ids
+    )
+
+
+def _am_record_media_probe(state):
+    try:
+        state = state or {}
+        dur = int(state.get('duration_ms') or 0)
+        pos = state.get('position_ms')
+        pos = None if pos is None else max(0, int(pos))
+        _AM_MEDIA_PROBE['mono'] = time.monotonic()
+        if dur > 0:
+            _AM_MEDIA_PROBE['duration_ms'] = dur
+        if pos is not None:
+            _AM_MEDIA_PROBE['position_ms'] = pos
+    except Exception:
+        pass
+
+
+def _am_probe_snapshot(max_age_s=6.0):
+    try:
+        if time.monotonic() - float(_AM_MEDIA_PROBE.get('mono') or 0.0) <= float(max_age_s):
+            return dict(_AM_MEDIA_PROBE)
+    except Exception:
+        pass
+    return {}
+
+
+def _limbus_am_cache_search(song_name, artist='', source='网易云', trans_only=False,
+                            provider_track_id=None, provider_duration_ms=0, prefer_precise=True,
+                            provider_locked=False, require_translation_pair=False):
+    previous = globals().get('_AM_SEARCH_PRE')
+    if not callable(previous):
+        return None, 0
+    kwargs = {
+        'provider_track_id': provider_track_id,
+        'provider_duration_ms': provider_duration_ms,
+        'prefer_precise': prefer_precise,
+    }
+    if bool(provider_locked):
+        kwargs['provider_locked'] = True
+    if bool(require_translation_pair):
+        kwargs['require_translation_pair'] = True
+
+    def _original():
+        return previous(song_name, artist, source, trans_only, **kwargs)
+
+    try:
+        active_player = _h26_active_player() if callable(globals().get('_h26_active_player')) else ''
+    except Exception:
+        active_player = ''
+    if active_player != 'Apple Music' or bool(trans_only) or bool(provider_locked) or bool(require_translation_pair):
+        return _original()
+
+    hit = None
+    expected_ms = 0
+    lookup_ids = set()
+    try:
+        files = _am_cache_files(_am_cache_roots())
+        if files:
+            probe = _am_probe_snapshot()
+            expected_ms = int(provider_duration_ms or probe.get('duration_ms') or 0)
+            position_ms = probe.get('position_ms') if probe else None
+            lookup_ids = _am_lookup_track_ids(song_name, artist, expected_ms)
+            hit = _am_select_candidate(
+                files, duration_ms=expected_ms, position_ms=position_ms, allowed_ids=lookup_ids
+            )
+    except Exception as exc:
+        hit = None
+        try:
+            write_error_log('Apple Music本地缓存歌词读取失败', exc)
+        except Exception:
+            pass
+    if not hit:
+        return _original()
+
+    try:
+        LyricSearchEngine._set_provider_meta(
+            source=str(source or ''), lyric_payload_source='Apple Music',
+            am_local_cache=True, am_cache_track_id=str(hit.get('track_id') or ''),
+            am_cache_file=os.path.basename(str(hit.get('path') or '')),
+            am_cache_duration_ms=int(hit.get('duration_ms') or 0),
+        )
+        LyricSearchEngine.last_error = ''
+    except Exception:
+        pass
+    try:
+        write_error_log('Apple Music本地缓存歌词命中', detail=(
+            f'song={song_name} | artist={artist} | track_id={hit.get("track_id") or "<none>"} | '
+            f'catalog_ids={",".join(sorted(lookup_ids)) or "<none>"} | '
+            f'cache={os.path.basename(str(hit.get("path") or ""))} | duration={int(hit.get("duration_ms") or 0)}ms | '
+            f'lines={int(hit.get("lines") or 0)} | provider-network=skip'))
+    except Exception:
+        pass
+    return str(hit.get('lrc') or ''), int(hit.get('duration_ms') or expected_ms or 0)
+
+
+def _am_install_local_cache_search():
+    global _AM_SEARCH_PRE
+    current = getattr(LyricSearchEngine, 'search', None)
+    if not callable(current):
+        return False
+    if getattr(current, '_limbus_layer', '') == 'AMLC':
+        return False
+    _AM_SEARCH_PRE = current
+    LyricSearchEngine.search = staticmethod(_limbus_am_cache_search)
+    return True
+
+
+try:
+    _AM_INSTALLED = _am_install_local_cache_search()
+    if _AM_INSTALLED:
+        LyricSearchEngine.search._limbus_layer = 'AMLC'
+        LyricSearchEngine.search._limbus_policy = (
+            'Apple Music local TTML cache first; provider search fallback when no cached lyric matches'
+        )
+except Exception as _am_install_exc:
+    try:
+        write_error_log('Apple Music本地缓存歌词源安装失败', _am_install_exc)
+    except Exception:
+        pass
+
+
+def _limbus_am_activate():
+    """Idempotent re-assertion: keep AMLC outermost after every late patch."""
+    try:
+        current = getattr(LyricSearchEngine, 'search', None)
+        if callable(current) and getattr(current, '_limbus_layer', '') == 'AMLC':
+            return True
+        return bool(_am_install_local_cache_search())
+    except Exception:
+        return False
+
+
+try:
+    _limbus_am_activate()
+except Exception:
+    pass
+
+
+# ---- AMLC v2 helpers: catalog-ID identity, live media probe, liveness, strict session ----
+_AM_TRACK_ID_CACHE = {}
+_AM_LIVENESS_LOCK = threading.Lock()
+_AM_LIVENESS_STATE = {'mono': 0.0, 'alive': None, 'serial': 0}
+_AM_PROCESS_NAMES = ('applemusic.exe',)
+
+
+def _am_clean_artist(artist):
+    text = str(artist or '').strip()
+    for sep in (' — ', ' – ', ' - '):
+        if sep in text:
+            return text.split(sep, 1)[0].strip()
+    return text
+
+
+def _am_norm_key(text):
+    return re.sub(r'[\s\W_]+', '', str(text or '').casefold())
+
+
+def _am_artist_tokens(text):
+    return {tok for tok in re.findall(r'[a-z0-9]+|[\u3400-\u9fff]+', str(text or '').casefold()) if len(tok) >= 2}
+
+
+def _am_lookup_track_ids(song, artist, duration_ms=0):
+    """Resolve the playing song to Apple Music catalog song IDs via the free iTunes Search API.
+
+    Cache files carry no title/artist, only the catalog song ID and the TTML timeline, so this
+    lookup is what lets a cached lyric be tied to the exact Apple Music song being played.
+    An exact localized title match is preferred.  Apple's catalog metadata can be stored in
+    another language (e.g. an English track name for a Chinese song), so a row also matches
+    when its duration agrees with the playing track (within max(1.5s, 1%)) and the artist
+    names share a token.  Returns an empty set when the lookup fails or the song is not found.
+    """
+    title = str(song or '').strip()
+    artist_name = _am_clean_artist(artist)
+    if not title:
+        return set()
+    duration_ms = int(duration_ms or 0)
+    key = (_am_norm_key(title), _am_norm_key(artist_name))
+    cached = _AM_TRACK_ID_CACHE.get(key)
+    if isinstance(cached, (set, frozenset)):
+        return set(cached)
+    ids = set()
+    try:
+        resp = requests.get(
+            'https://itunes.apple.com/search',
+            params={'term': f'{title} {artist_name}'.strip(), 'entity': 'song', 'limit': 25},
+            timeout=2.5,
+        )
+        payload = resp.json() if resp is not None and resp.status_code == 200 else {}
+        want_title = _am_norm_key(title)
+        want_artist_key = _am_norm_key(artist_name)
+        want_artist_tokens = _am_artist_tokens(artist_name)
+        dur_tol = max(1500, int(duration_ms * 0.01)) if duration_ms > 0 else 0
+        for row in (payload or {}).get('results') or []:
+            rid = str(row.get('trackId') or '')
+            if not rid.isdigit():
+                continue
+            rtitle = _am_norm_key(row.get('trackName'))
+            rartist_key = _am_norm_key(row.get('artistName'))
+            artist_ok = (not want_artist_key) or (not rartist_key) or (
+                want_artist_key in rartist_key or rartist_key in want_artist_key
+            )
+            if not artist_ok and want_artist_tokens:
+                artist_ok = bool(want_artist_tokens & _am_artist_tokens(row.get('artistName')))
+            if not artist_ok:
+                continue
+            if rtitle == want_title:
+                ids.add(rid)
+                continue
+            if duration_ms > 0:
+                try:
+                    rmillis = int(row.get('trackTimeMillis') or 0)
+                except Exception:
+                    rmillis = 0
+                if rmillis > 0 and abs(rmillis - duration_ms) <= dur_tol:
+                    ids.add(rid)
+    except Exception:
+        ids = set()
+    if ids:
+        _AM_TRACK_ID_CACHE[key] = frozenset(ids)
+    return ids
+
+
+
+
+def _am_process_alive(names):
+    if os.name != 'nt':
+        return None
+    wanted = {str(n).lower() for n in names}
+    try:
+        from ctypes import wintypes as _wt
+        class _PROCESSENTRY32W(ctypes.Structure):
+            _fields_ = [
+                ('dwSize', _wt.DWORD), ('cntUsage', _wt.DWORD),
+                ('th32ProcessID', _wt.DWORD), ('th32DefaultHeapID', ctypes.c_void_p),
+                ('th32ModuleID', _wt.DWORD), ('cntThreads', _wt.DWORD),
+                ('th32ParentProcessID', _wt.DWORD), ('pcPriClassBase', _wt.LONG),
+                ('dwFlags', _wt.DWORD), ('szExeFile', _wt.WCHAR * 260),
+            ]
+        k32 = ctypes.windll.kernel32
+        k32.CreateToolhelp32Snapshot.argtypes = [_wt.DWORD, _wt.DWORD]
+        k32.CreateToolhelp32Snapshot.restype = _wt.HANDLE
+        k32.Process32FirstW.argtypes = [_wt.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
+        k32.Process32FirstW.restype = _wt.BOOL
+        k32.Process32NextW.argtypes = [_wt.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
+        k32.Process32NextW.restype = _wt.BOOL
+        k32.CloseHandle.argtypes = [_wt.HANDLE]
+        k32.CloseHandle.restype = _wt.BOOL
+        snap = k32.CreateToolhelp32Snapshot(0x00000002, 0)
+        invalid = ctypes.c_void_p(-1).value
+        if not snap or int(ctypes.cast(snap, ctypes.c_void_p).value or 0) == int(invalid):
+            return None
+        try:
+            entry = _PROCESSENTRY32W()
+            entry.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
+            ok = k32.Process32FirstW(snap, ctypes.byref(entry))
+            while ok:
+                if str(entry.szExeFile or '').lower() in wanted:
+                    return True
+                ok = k32.Process32NextW(snap, ctypes.byref(entry))
+        finally:
+            try:
+                k32.CloseHandle(snap)
+            except Exception:
+                pass
+        return False
+    except Exception:
+        return None
+
+
+def _am_player_liveness_snapshot(self, process_stem=None):
+    try:
+        stem = MediaSessionSync._process_stem(process_stem or self._process_hint)
+    except Exception:
+        stem = ''
+    if stem == 'applemusic':
+        now_ms = time.monotonic() * 1000.0
+        with _AM_LIVENESS_LOCK:
+            age = now_ms - float(_AM_LIVENESS_STATE['mono'] or 0.0)
+            if age > 900.0 or _AM_LIVENESS_STATE['alive'] is None:
+                alive = _am_process_alive(_AM_PROCESS_NAMES)
+                previous = _AM_LIVENESS_STATE['alive']
+                _AM_LIVENESS_STATE['alive'] = alive
+                _AM_LIVENESS_STATE['mono'] = now_ms
+                if alive != previous:
+                    _AM_LIVENESS_STATE['serial'] = int(_AM_LIVENESS_STATE.get('serial') or 0) + 1
+                    try:
+                        write_error_log('Apple Music进程存活状态变化', detail=(
+                            f'alive={alive} | serial={_AM_LIVENESS_STATE["serial"]}'))
+                    except Exception:
+                        pass
+                age = 0.0
+            alive = _AM_LIVENESS_STATE['alive']
+            serial = int(_AM_LIVENESS_STATE.get('serial') or 0)
+        return {
+            'process': 'applemusic', 'alive': alive,
+            'dead_streak': 0 if alive is not False else 2,
+            'age_ms': age, 'serial': serial, 'probe_ms': 0.0,
+        }
+    return _AM_LIVENESS_PRE(self, process_stem)
+
+
+_AM_LIVENESS_PRE = MediaSessionSync._player_liveness_snapshot
+MediaSessionSync._player_liveness_snapshot = _am_player_liveness_snapshot
+
+_AM_STRICT_PRE = MediaSessionSync._strict_builtin_process
+
+
+def _am_strict_builtin_process(cls, process_name):
+    try:
+        if cls._process_stem(process_name) == 'applemusic':
+            return True
+    except Exception:
+        pass
+    return bool(_AM_STRICT_PRE(process_name))
+
+
+MediaSessionSync._strict_builtin_process = classmethod(_am_strict_builtin_process)
+
+_AM_SNAPSHOT_PRE = MediaSessionSync.snapshot
+
+
+def _am_snapshot_tap(self, *args, **kwargs):
+    state = _AM_SNAPSHOT_PRE(self, *args, **kwargs)
+    try:
+        _am_record_media_probe(state)
+    except Exception:
+        pass
+    return state
+
+
+MediaSessionSync.snapshot = _am_snapshot_tap
 
 if __name__ == "__main__":
     if '--v137-semantic-fixture' in sys.argv:

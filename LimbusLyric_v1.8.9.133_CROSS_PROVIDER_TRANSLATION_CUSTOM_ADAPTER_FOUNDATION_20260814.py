@@ -665,7 +665,7 @@ SAFE_RANDOM_FONT_BY_SCRIPT = {
     'western': SAFE_RANDOM_FONT_PREFERRED,
     'other': ('Segoe UI', 'Arial', 'Noto Sans') + SAFE_RANDOM_FONT_PREFERRED,
 }
-PLAYER_BUILTIN_ORDER = ('网易云音乐', 'QQ音乐', '酷狗音乐', 'Spotify')
+PLAYER_BUILTIN_ORDER = ('网易云音乐', 'QQ音乐', '酷狗音乐', 'Spotify', 'Apple Music')
 LYRIC_SOURCE_ORDER = ('网易云', 'QQ音乐', '酷狗')
 ENTRANCE_EFFECT_VALUES = ('smart', 'soft', 'typewriter', 'rise', 'slide', 'bounce', 'token')
 # v110 legacy values are preserved by the A/B flag inside _entrance_attack_profile.
@@ -2132,6 +2132,13 @@ DEFAULT_PLAYERS = {
     },
     "Spotify": {
         "process": "spotify.exe",
+        "pattern": r'^(.+?)\s*[-–—－]\s*(.+?)$'
+    },
+    "Apple Music": {
+        # Apple Music for Windows (Microsoft Store package AppleInc.AppleMusicWin)
+        # exposes a standard Windows media session; playback state/position come from
+        # GSMTC and lyrics are matched through the NetEase/QQ/KuGou providers.
+        "process": "AppleMusic.exe",
         "pattern": r'^(.+?)\s*[-–—－]\s*(.+?)$'
     }
 }
@@ -46209,13 +46216,31 @@ MediaSessionSync._guard_auto_local_handoff = _h13_guard_auto_local_handoff
 
 _LIMBUS_H13_ZERO_TOUCH_PRE = ControlPanel._arm_zero_touch_selected_player
 
+# Windows GSMTC-local players: no vendor login/API is used; playback state and position
+# come from the player's own Windows media session and lyrics come from the selected
+# lyric provider (NetEase / QQ / KuGou).
+_H13_GSMTC_LOCAL_PLAYERS = ('Spotify', 'Apple Music')
+
+
+def _h13_selected_gsmtc_process(self, player_name):
+    default = 'spotify.exe' if str(player_name) == 'Spotify' else 'AppleMusic.exe'
+    try:
+        return str((self.players.get(player_name, {}) or {}).get('process') or default)
+    except Exception:
+        return default
+
+
 def _h13_arm_zero_touch_selected_player(self):
-    if str(self.player_combo.currentText() or '')!='Spotify': return _LIMBUS_H13_ZERO_TOUCH_PRE(self)
+    player_name = str(self.player_combo.currentText() or '')
+    if player_name not in _H13_GSMTC_LOCAL_PLAYERS: return _LIMBUS_H13_ZERO_TOUCH_PRE(self)
     if not BUILTIN_ZERO_TOUCH_BOOTSTRAP_ENABLED or self._is_started or not self.auto_track_check.isChecked(): return
-    process_name=str((self.players.get('Spotify',{}) or {}).get('process') or 'spotify.exe')
-    self.media_sync.start(process_name); self._is_started=True; self._auto_armed=True; self._zero_touch_armed=True; self._zero_touch_player='Spotify'; self._zero_touch_first_attach_pending=bool(not self._loaded_track_key or str(getattr(self,'_loaded_player',''))!='Spotify'); self._zero_touch_armed_mono=time.monotonic()
-    self.status.setText('状态：Spotify 自动读词已就绪；使用 Windows 本地媒体会话同步，不需要 Spotify 登录授权')
-    try: write_error_log('Spotify零操作启动已武装',detail=f'process=spotify.exe | first_attach={int(self._zero_touch_first_attach_pending)} | authority=GSMTC-local-only')
+    process_name = _h13_selected_gsmtc_process(self, player_name)
+    self.media_sync.start(process_name); self._is_started=True; self._auto_armed=True; self._zero_touch_armed=True; self._zero_touch_player=player_name; self._zero_touch_first_attach_pending=bool(not self._loaded_track_key or str(getattr(self,'_loaded_player',''))!=player_name); self._zero_touch_armed_mono=time.monotonic()
+    if player_name == 'Spotify':
+        self.status.setText('状态：Spotify 自动读词已就绪；使用 Windows 本地媒体会话同步，不需要 Spotify 登录授权')
+    else:
+        self.status.setText('状态：Apple Music 自动读词已就绪；使用 Windows 本地媒体会话同步，歌词由所选歌词源补全')
+    try: write_error_log(f'{player_name}零操作启动已武装',detail=f'process={process_name} | first_attach={int(self._zero_touch_first_attach_pending)} | authority=GSMTC-local-only')
     except Exception: pass
     QTimer.singleShot(80,self._monitor_track_change)
 ControlPanel._arm_zero_touch_selected_player = _h13_arm_zero_touch_selected_player
@@ -46223,14 +46248,15 @@ ControlPanel._arm_zero_touch_selected_player = _h13_arm_zero_touch_selected_play
 _LIMBUS_H13_WARMUP_PRE = ControlPanel._warmup_selected_player
 
 def _h13_warmup_selected_player(self):
-    if str(self.player_combo.currentText() or '')!='Spotify': return _LIMBUS_H13_WARMUP_PRE(self)
+    player_name = str(self.player_combo.currentText() or '')
+    if player_name not in _H13_GSMTC_LOCAL_PLAYERS: return _LIMBUS_H13_WARMUP_PRE(self)
     try:
-        process_name='spotify.exe'; switched=bool(getattr(self,'_zero_touch_armed',False) and str(getattr(self,'_zero_touch_player','') or '')!='Spotify')
+        process_name = _h13_selected_gsmtc_process(self, player_name); switched=bool(getattr(self,'_zero_touch_armed',False) and str(getattr(self,'_zero_touch_player','') or '')!=player_name)
         if switched:
             self._zero_touch_armed=False; self._zero_touch_player=''; self._zero_touch_first_attach_pending=False; self._is_started=False; self._auto_armed=False
         self.media_sync.start(process_name)
         if self.auto_track_check.isChecked(): QTimer.singleShot(0,self._arm_zero_touch_selected_player)
-    except Exception as exc: write_error_log('Spotify同步预热失败',exc)
+    except Exception as exc: write_error_log(f'{player_name}同步预热失败',exc)
 ControlPanel._warmup_selected_player = _h13_warmup_selected_player
 
 _LIMBUS_H13_MANUAL_IDENTITY_PRE = ControlPanel._manual_fetch_identity_worker
@@ -46281,17 +46307,21 @@ ControlPanel._manual_fetch_identity_worker = _h13_manual_fetch_identity_worker
 _LIMBUS_H13_DETECTED_PRE = ControlPanel._detected_player_track
 
 def _h13_detected_player_track(self):
-    if str(self.player_combo.currentText() or '')!='Spotify':
+    player_name=str(self.player_combo.currentText() or '')
+    if player_name not in _H13_GSMTC_LOCAL_PLAYERS:
         return _LIMBUS_H13_DETECTED_PRE(self)
-    # Avoid even queuing the generic title/window discovery lane for Spotify. The selected
-    # spotify.exe GSMTC session is the sole canonical identity witness in H13.
+    # Avoid even queuing the generic title/window discovery lane for GSMTC-local players.
+    # The selected player's own Windows media session is the sole canonical identity witness.
     try:
         state=self.media_sync.snapshot() or {}
         song=str(state.get('media_title') or '').strip()
         artist=str(state.get('media_artist') or '').strip()
         source=str(state.get('media_source') or '')
-        process_name=str((self.players.get('Spotify',{}) or {}).get('process') or 'spotify.exe')
-        shell={'spotify','spotify music','spotify premium','spotify free'}
+        process_name=_h13_selected_gsmtc_process(self, player_name)
+        if player_name=='Spotify':
+            shell={'spotify','spotify music','spotify premium','spotify free'}
+        else:
+            shell={'applemusic','applemusicpreview','音乐'}
         if (song and len(song)<180 and _clean_name(song).casefold() not in shell and
                 self.media_sync._source_matches_process_hint(source,process_name)):
             return song,artist
@@ -47949,6 +47979,7 @@ def _h26_player_process_stems(player_name):
         '网易云音乐': {'cloudmusic'},
         '酷狗音乐': {'kgmusic', 'kugou'},
         'Spotify': {'spotify'},
+        'Apple Music': {'applemusic'},
     }.get(name, set())
 
 

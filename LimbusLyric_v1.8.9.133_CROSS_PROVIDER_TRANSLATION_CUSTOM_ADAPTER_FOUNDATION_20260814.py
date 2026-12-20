@@ -86794,41 +86794,67 @@ def _am_file_candidates(path, mtime_ns, size):
     return items
 
 
-def _am_select_candidate(files, duration_ms=0, position_ms=None):
+def _am_select_candidate(files, duration_ms=0, position_ms=None, allowed_ids=None):
     duration_ms = int(duration_ms or 0)
     pos = None if position_ms is None else max(0, int(position_ms))
-    best = None
+    allowed = {str(x).strip() for x in (allowed_ids or set()) if str(x or '').strip()}
+    candidates = []
     for mtime_ns, path, size in files:
         for item in _am_file_candidates(path, mtime_ns, size):
-            lyric_dur = int(item.get('duration_ms') or 0)
-            if duration_ms > 0 and lyric_dur > 0 and lyric_dur > duration_ms + _AM_TIMELINE_SLACK_MS:
+            candidates.append((int(mtime_ns), path, item))
+    if not candidates:
+        return None
+
+    def _pack(mtime_ns, path, item):
+        return {
+            'lrc': item['lrc'],
+            'duration_ms': int(item.get('duration_ms') or duration_ms or 0),
+            'track_id': str(item.get('track_id') or ''),
+            'path': path,
+            'mtime_ns': int(mtime_ns),
+            'lines': int(item.get('lines') or 0),
+        }
+
+    if allowed:
+        # The catalog song ID is the authoritative identity: accept only a cached lyric whose
+        # catalog id matches the playing Apple Music song.
+        matched = [row for row in candidates if str(row[2].get('track_id') or '') in allowed]
+        if not matched:
+            return None
+        matched.sort(key=lambda row: -row[0])
+        return _pack(*matched[0])
+
+    # Fallback when the catalog lookup was unavailable: only accept a single unambiguous
+    # cached lyric.  Several different cached songs fitting the duration window is ambiguous
+    # and must fall back to the network providers instead of guessing.
+    valid = []
+    for mtime_ns, path, item in candidates:
+        lyric_dur = int(item.get('duration_ms') or 0)
+        if duration_ms > 0:
+            if lyric_dur <= 0:
                 continue
-            if pos is not None and pos > 10000 and lyric_dur > 0 and pos > lyric_dur + _AM_TIMELINE_SLACK_MS:
+            if lyric_dur > duration_ms + _AM_TIMELINE_SLACK_MS:
                 continue
-            if duration_ms > 0 and lyric_dur > 0:
-                gap = abs(lyric_dur - duration_ms)
-                near = 1 if gap <= max(_AM_TIMELINE_SLACK_MS, int(duration_ms * 0.02)) else 0
-                score = (near, -gap, int(mtime_ns))
-            else:
-                score = (1, -(10 ** 9), int(mtime_ns))
-            if best is None or score > best[0]:
-                best = (score, {
-                    'lrc': item['lrc'],
-                    'duration_ms': lyric_dur or duration_ms,
-                    'track_id': str(item.get('track_id') or ''),
-                    'path': path,
-                    'mtime_ns': int(mtime_ns),
-                    'lines': int(item.get('lines') or 0),
-                })
-    return best[1] if best else None
+            if pos is not None and pos > 12000 and pos > lyric_dur + _AM_TIMELINE_SLACK_MS:
+                continue
+        valid.append((mtime_ns, path, item))
+    if not valid:
+        return None
+    identities = {(str(it.get('track_id') or ''), int(it.get('duration_ms') or 0)) for _m, _p, it in valid}
+    if len(identities) != 1:
+        return None
+    valid.sort(key=lambda row: -row[0])
+    return _pack(*valid[0])
 
 
-def _am_fetch_local(song='', artist='', duration_ms=0, position_ms=None):
+def _am_fetch_local(song='', artist='', duration_ms=0, position_ms=None, allowed_ids=None):
     roots = _am_cache_roots()
     files = _am_cache_files(roots)
     if not files:
         return None
-    return _am_select_candidate(files, duration_ms=duration_ms, position_ms=position_ms)
+    return _am_select_candidate(
+        files, duration_ms=duration_ms, position_ms=position_ms, allowed_ids=allowed_ids
+    )
 
 
 def _am_record_media_probe(state):
@@ -86882,11 +86908,18 @@ def _limbus_am_cache_search(song_name, artist='', source='网易云', trans_only
         return _original()
 
     hit = None
+    expected_ms = 0
+    lookup_ids = set()
     try:
-        probe = _am_probe_snapshot()
-        expected_ms = int(provider_duration_ms or probe.get('duration_ms') or 0)
-        position_ms = probe.get('position_ms') if probe else None
-        hit = _am_fetch_local(song_name, artist, expected_ms, position_ms)
+        files = _am_cache_files(_am_cache_roots())
+        if files:
+            probe = _am_probe_snapshot()
+            expected_ms = int(provider_duration_ms or probe.get('duration_ms') or 0)
+            position_ms = probe.get('position_ms') if probe else None
+            lookup_ids = _am_lookup_track_ids(song_name, artist)
+            hit = _am_select_candidate(
+                files, duration_ms=expected_ms, position_ms=position_ms, allowed_ids=lookup_ids
+            )
     except Exception as exc:
         hit = None
         try:
@@ -86896,7 +86929,6 @@ def _limbus_am_cache_search(song_name, artist='', source='网易云', trans_only
     if not hit:
         return _original()
 
-    expected_ms = int(provider_duration_ms or 0)
     try:
         LyricSearchEngine._set_provider_meta(
             source=str(source or ''), lyric_payload_source='Apple Music',
@@ -86910,6 +86942,7 @@ def _limbus_am_cache_search(song_name, artist='', source='网易云', trans_only
     try:
         write_error_log('Apple Music本地缓存歌词命中', detail=(
             f'song={song_name} | artist={artist} | track_id={hit.get("track_id") or "<none>"} | '
+            f'catalog_ids={",".join(sorted(lookup_ids)) or "<none>"} | '
             f'cache={os.path.basename(str(hit.get("path") or ""))} | duration={int(hit.get("duration_ms") or 0)}ms | '
             f'lines={int(hit.get("lines") or 0)} | provider-network=skip'))
     except Exception:
@@ -86958,6 +86991,176 @@ try:
     _limbus_am_activate()
 except Exception:
     pass
+
+
+# ---- AMLC v2 helpers: catalog-ID identity, live media probe, liveness, strict session ----
+_AM_TRACK_ID_CACHE = {}
+_AM_LIVENESS_LOCK = threading.Lock()
+_AM_LIVENESS_STATE = {'mono': 0.0, 'alive': None, 'serial': 0}
+_AM_PROCESS_NAMES = ('applemusic.exe',)
+
+
+def _am_clean_artist(artist):
+    text = str(artist or '').strip()
+    for sep in (' — ', ' – ', ' - '):
+        if sep in text:
+            return text.split(sep, 1)[0].strip()
+    return text
+
+
+def _am_norm_key(text):
+    return re.sub(r'[\s\W_]+', '', str(text or '').casefold())
+
+
+def _am_lookup_track_ids(song, artist):
+    """Resolve the playing song to Apple Music catalog song IDs via the free iTunes Search API.
+
+    Cache files carry no title/artist, only the catalog song ID and the TTML timeline, so this
+    lookup is what lets a cached lyric be tied to the exact Apple Music song being played.
+    Returns an empty set when the lookup fails or the song is not found (heuristic fallback).
+    """
+    title = str(song or '').strip()
+    artist_name = _am_clean_artist(artist)
+    if not title:
+        return set()
+    key = (_am_norm_key(title), _am_norm_key(artist_name))
+    cached = _AM_TRACK_ID_CACHE.get(key)
+    if isinstance(cached, (set, frozenset)):
+        return set(cached)
+    ids = set()
+    try:
+        resp = requests.get(
+            'https://itunes.apple.com/search',
+            params={'term': f'{title} {artist_name}'.strip(), 'entity': 'song', 'limit': 15},
+            timeout=2.5,
+        )
+        payload = resp.json() if resp is not None and resp.status_code == 200 else {}
+        want_title = _am_norm_key(title)
+        want_artist = _am_norm_key(artist_name)
+        for row in (payload or {}).get('results') or []:
+            rid = str(row.get('trackId') or '')
+            if not rid.isdigit():
+                continue
+            if _am_norm_key(row.get('trackName')) != want_title:
+                continue
+            rartist = _am_norm_key(row.get('artistName'))
+            if want_artist and rartist and want_artist not in rartist and rartist not in want_artist:
+                continue
+            ids.add(rid)
+    except Exception:
+        ids = set()
+    if ids:
+        _AM_TRACK_ID_CACHE[key] = frozenset(ids)
+    return ids
+
+
+def _am_process_alive(names):
+    if os.name != 'nt':
+        return None
+    wanted = {str(n).lower() for n in names}
+    try:
+        from ctypes import wintypes as _wt
+        class _PROCESSENTRY32W(ctypes.Structure):
+            _fields_ = [
+                ('dwSize', _wt.DWORD), ('cntUsage', _wt.DWORD),
+                ('th32ProcessID', _wt.DWORD), ('th32DefaultHeapID', ctypes.c_void_p),
+                ('th32ModuleID', _wt.DWORD), ('cntThreads', _wt.DWORD),
+                ('th32ParentProcessID', _wt.DWORD), ('pcPriClassBase', _wt.LONG),
+                ('dwFlags', _wt.DWORD), ('szExeFile', _wt.WCHAR * 260),
+            ]
+        k32 = ctypes.windll.kernel32
+        k32.CreateToolhelp32Snapshot.argtypes = [_wt.DWORD, _wt.DWORD]
+        k32.CreateToolhelp32Snapshot.restype = _wt.HANDLE
+        k32.Process32FirstW.argtypes = [_wt.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
+        k32.Process32FirstW.restype = _wt.BOOL
+        k32.Process32NextW.argtypes = [_wt.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
+        k32.Process32NextW.restype = _wt.BOOL
+        k32.CloseHandle.argtypes = [_wt.HANDLE]
+        k32.CloseHandle.restype = _wt.BOOL
+        snap = k32.CreateToolhelp32Snapshot(0x00000002, 0)
+        invalid = ctypes.c_void_p(-1).value
+        if not snap or int(ctypes.cast(snap, ctypes.c_void_p).value or 0) == int(invalid):
+            return None
+        try:
+            entry = _PROCESSENTRY32W()
+            entry.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
+            ok = k32.Process32FirstW(snap, ctypes.byref(entry))
+            while ok:
+                if str(entry.szExeFile or '').lower() in wanted:
+                    return True
+                ok = k32.Process32NextW(snap, ctypes.byref(entry))
+        finally:
+            try:
+                k32.CloseHandle(snap)
+            except Exception:
+                pass
+        return False
+    except Exception:
+        return None
+
+
+def _am_player_liveness_snapshot(self, process_stem=None):
+    try:
+        stem = MediaSessionSync._process_stem(process_stem or self._process_hint)
+    except Exception:
+        stem = ''
+    if stem == 'applemusic':
+        now_ms = time.monotonic() * 1000.0
+        with _AM_LIVENESS_LOCK:
+            age = now_ms - float(_AM_LIVENESS_STATE['mono'] or 0.0)
+            if age > 900.0 or _AM_LIVENESS_STATE['alive'] is None:
+                alive = _am_process_alive(_AM_PROCESS_NAMES)
+                previous = _AM_LIVENESS_STATE['alive']
+                _AM_LIVENESS_STATE['alive'] = alive
+                _AM_LIVENESS_STATE['mono'] = now_ms
+                if alive != previous:
+                    _AM_LIVENESS_STATE['serial'] = int(_AM_LIVENESS_STATE.get('serial') or 0) + 1
+                    try:
+                        write_error_log('Apple Music进程存活状态变化', detail=(
+                            f'alive={alive} | serial={_AM_LIVENESS_STATE["serial"]}'))
+                    except Exception:
+                        pass
+                age = 0.0
+            alive = _AM_LIVENESS_STATE['alive']
+            serial = int(_AM_LIVENESS_STATE.get('serial') or 0)
+        return {
+            'process': 'applemusic', 'alive': alive,
+            'dead_streak': 0 if alive is not False else 2,
+            'age_ms': age, 'serial': serial, 'probe_ms': 0.0,
+        }
+    return _AM_LIVENESS_PRE(self, process_stem)
+
+
+_AM_LIVENESS_PRE = MediaSessionSync._player_liveness_snapshot
+MediaSessionSync._player_liveness_snapshot = _am_player_liveness_snapshot
+
+_AM_STRICT_PRE = MediaSessionSync._strict_builtin_process
+
+
+def _am_strict_builtin_process(cls, process_name):
+    try:
+        if cls._process_stem(process_name) == 'applemusic':
+            return True
+    except Exception:
+        pass
+    return bool(_AM_STRICT_PRE(process_name))
+
+
+MediaSessionSync._strict_builtin_process = classmethod(_am_strict_builtin_process)
+
+_AM_SNAPSHOT_PRE = MediaSessionSync.snapshot
+
+
+def _am_snapshot_tap(self, *args, **kwargs):
+    state = _AM_SNAPSHOT_PRE(self, *args, **kwargs)
+    try:
+        _am_record_media_probe(state)
+    except Exception:
+        pass
+    return state
+
+
+MediaSessionSync.snapshot = _am_snapshot_tap
 
 if __name__ == "__main__":
     if '--v137-semantic-fixture' in sys.argv:

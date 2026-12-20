@@ -40672,7 +40672,11 @@ class ControlPanel(QWidget):
             bool(getattr(self, '_zero_touch_first_attach_pending', False)) or
             bool(getattr(self, '_player_dead_waiting_reopen', False))
         ):
-            return
+            # GSMTC-local players (Spotify / Apple Music) have no built-in process-liveness
+            # probe; their identity comes from a source-affine Windows media session, so the
+            # built-in UNKNOWN-epoch guard must not stall their first attach.
+            if str(self.player_combo.currentText() or '') not in ('Spotify', 'Apple Music'):
+                return
         song, artist = self._detected_player_track()
         if not song:
             return
